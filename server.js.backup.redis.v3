@@ -1,0 +1,259 @@
+const express = require('express');
+const { Pool } = require('pg');
+const jwt = require('jsonwebtoken');
+const bcryptjs = require('bcryptjs');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+require('dotenv').config();
+
+// ✅ IMPORTAR SEGURANÇA
+const security = require('./security-middleware');
+const logger = require('./logger');
+const { swaggerUi, specs } = require('./swagger');
+
+// ✅ IMPORTAR REDIS RATE LIMITING
+const { redisClient, rateLimiters } = require('./rate-limit-redis');
+
+const app = express();
+
+// ✅ CONFIAR NO PROXY (Nginx)
+app.set('trust proxy', 1);
+
+// ✅ HELMET (headers seguros)
+app.use(security.helmetConfig);
+
+// ✅ CORS REFINADO
+app.use(cors(security.corsConfig));
+
+// ✅ Limite de payload
+app.use(express.json({ limit: '10kb' }));
+
+// ✅ SANITIZAÇÃO
+app.use(security.sanitize);
+
+// ✅ RATE LIMITING GLOBAL COM REDIS
+app.use(rateLimiters.global);
+
+// ✅ SWAGGER UI
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(specs));
+
+// ✅ POOL PostgreSQL
+const pool = new Pool({
+  host: process.env.DB_HOST || '127.0.0.1',
+  port: process.env.DB_PORT || 5432,
+  user: 'agendamentos_user',
+  password: process.env.DB_PASSWORD || 'PostgreSQL@Agendamentos2026!',
+  database: 'agendamentos_db',
+  max: 20,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 2000,
+});
+
+pool.on('error', (err) => {
+  logger.error('Pool error:', err);
+});
+
+pool.connect((err, client, release) => {
+  if (err) {
+    logger.error('Connection error:', err);
+  } else {
+    logger.info('✅ PostgreSQL conectado');
+    release();
+  }
+});
+
+// ✅ FUNÇÃO: Autenticar JWT
+const authenticateToken = (req, res, next) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return res.status(401).json({ error: 'Token não fornecido' });
+  }
+
+  jwt.verify(token, process.env.JWT_SECRET || 'sua_chave_secreta_super_segura_2026', (err, user) => {
+    if (err) {
+      logger.warn('Token inválido:', err.message);
+      return res.status(403).json({ error: 'Token inválido' });
+    }
+    req.user = user;
+    next();
+  });
+};
+
+// ✅ ENDPOINT: LOGIN
+app.post('/api/login', rateLimiters.login, security.validateInput(security.loginValidators), async (req, res) => {
+  const errors = security.validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({ errors: errors.array() });
+  }
+
+  const { email, senha } = req.body;
+
+  try {
+    const result = await pool.query('SELECT * FROM usuarios WHERE email = $1', [email]);
+
+    if (result.rows.length === 0) {
+      logger.warn(`❌ Login falhou: usuário ${email} não existe`);
+      return res.status(401).json({ error: 'Email ou senha incorretos' });
+    }
+
+    const user = result.rows[0];
+    const validPassword = await bcryptjs.compare(senha, user.senha);
+
+    if (!validPassword) {
+      logger.warn(`❌ Login falhou: senha incorreta para ${email}`);
+      return res.status(401).json({ error: 'Email ou senha incorretos' });
+    }
+
+    const token = jwt.sign(
+      { id: user.id, email: user.email, nome: user.nome },
+      process.env.JWT_SECRET || 'sua_chave_secreta_super_segura_2026',
+      { expiresIn: '24h' }
+    );
+
+    logger.info(`✅ Login bem-sucedido: ${email}`);
+    res.json({ token, user: { id: user.id, email: user.email, nome: user.nome } });
+  } catch (err) {
+    logger.error('Erro ao fazer login:', err);
+    res.status(500).json({ error: 'Erro ao fazer login' });
+  }
+});
+
+// ✅ ENDPOINT: REGISTER
+app.post('/api/register', rateLimiters.register, security.validateInput(security.registerValidators), async (req, res) => {
+  const errors = security.validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({ errors: errors.array() });
+  }
+
+  const { nome, email, senha, telefone } = req.body;
+
+  try {
+    const existingUser = await pool.query('SELECT * FROM usuarios WHERE email = $1', [email]);
+
+    if (existingUser.rows.length > 0) {
+      logger.warn(`❌ Registro falhou: email ${email} já existe`);
+      return res.status(400).json({ error: 'Email já cadastrado' });
+    }
+
+    const hashedPassword = await bcryptjs.hash(senha, 12);
+
+    const result = await pool.query(
+      'INSERT INTO usuarios (nome, email, senha, telefone, ativo, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+      [nome, email, hashedPassword, telefone, true, new Date()]
+    );
+
+    const token = jwt.sign(
+      { id: result.rows[0].id, email: result.rows[0].email, nome: result.rows[0].nome },
+      process.env.JWT_SECRET || 'sua_chave_secreta_super_segura_2026',
+      { expiresIn: '24h' }
+    );
+
+    logger.info(`✅ Usuário registrado: ${email}`);
+    res.status(201).json({ token, user: { id: result.rows[0].id, email: result.rows[0].email, nome: result.rows[0].nome } });
+  } catch (err) {
+    logger.error('Erro ao registrar:', err);
+    res.status(500).json({ error: 'Erro ao registrar' });
+  }
+});
+
+// ✅ ENDPOINT: GET AGENDA
+app.get('/api/agenda', rateLimiters.agenda, authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM agendamentos WHERE usuario_id = $1 ORDER BY data, hora', [req.user.id]);
+    logger.info(`✅ Agenda consultada para usuário ${req.user.id}`);
+    res.json(result.rows);
+  } catch (err) {
+    logger.error('Erro ao buscar agenda:', err);
+    res.status(500).json({ error: 'Erro ao buscar agenda' });
+  }
+});
+
+// ✅ ENDPOINT: CRIAR AGENDAMENTO
+app.post('/api/agendamentos/criar', rateLimiters.criarAgendamento, authenticateToken, security.validateInput(security.agendamentoValidators), async (req, res) => {
+  const errors = security.validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({ errors: errors.array() });
+  }
+
+  const { data, hora, descricao } = req.body;
+
+  try {
+    const result = await pool.query(
+      'INSERT INTO agendamentos (usuario_id, data, hora, descricao, status, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+      [req.user.id, data, hora, descricao, 'confirmado', new Date()]
+    );
+
+    logger.info(`✅ Agendamento criado para usuário ${req.user.id}`);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    logger.error('Erro ao criar agendamento:', err);
+    res.status(500).json({ error: 'Erro ao criar agendamento' });
+  }
+});
+
+// ✅ ENDPOINT: GET USUARIOS
+app.get('/api/usuarios', authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT id, nome, email, telefone, ativo, created_at FROM usuarios');
+    logger.info('✅ Lista de usuários consultada');
+    res.json(result.rows);
+  } catch (err) {
+    logger.error('Erro ao buscar usuários:', err);
+    res.status(500).json({ error: 'Erro ao buscar usuários' });
+  }
+});
+
+// ✅ ENDPOINT: HEALTH CHECK
+app.get('/api/health', (req, res) => {
+  const health = {
+    status: 'online',
+    timestamp: new Date().toISOString(),
+    redis: redisClient.isOpen ? 'connected' : 'disconnected',
+    database: 'postgresql',
+  };
+  logger.info('✅ Health check OK');
+  res.json(health);
+});
+
+// ✅ ROOT ENDPOINT
+app.get('/', (req, res) => {
+  res.json({
+    message: 'API Agendamentos Profissionais v1.0.0',
+    status: 'online',
+    docs: '/api-docs',
+    endpoints: {
+      login: 'POST /api/login',
+      register: 'POST /api/register',
+      agenda: 'GET /api/agenda',
+      criar: 'POST /api/agendamentos/criar',
+      usuarios: 'GET /api/usuarios',
+      health: 'GET /api/health',
+    },
+  });
+});
+
+// ✅ 404 HANDLER
+app.use((req, res) => {
+  logger.warn(`❌ 404 Not Found: ${req.method} ${req.path}`);
+  res.status(404).json({ error: 'Endpoint não encontrado' });
+});
+
+// ✅ GLOBAL ERROR HANDLER
+app.use((err, req, res, next) => {
+  logger.error('Erro global:', err);
+  res.status(err.status || 500).json({
+    error: process.env.NODE_ENV === 'production' ? 'Erro interno do servidor' : err.message,
+  });
+});
+
+// ✅ INICIAR SERVIDOR
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  logger.info(`✅ Servidor rodando em http://localhost:${PORT}`);
+  logger.info(`📖 Documentação em http://localhost:${PORT}/api-docs`);
+});
+
+module.exports = app;
